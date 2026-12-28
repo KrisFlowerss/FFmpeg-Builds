@@ -1,11 +1,158 @@
+diff --git a/libass/ass.h b/libass/ass.h
+index 851ca7c..b91c3ca 100644
+--- a/libass/ass.h
++++ b/libass/ass.h
+@@ -82,6 +82,10 @@ typedef struct ass_image {
+         IMAGE_TYPE_SHADOW
+     } type;
+ 
++    // CBDT color bitmap: if `rgba` is non-NULL it holds premultiplied RGBA
++    // pixels (w * h * 4 bytes) and `bitmap`/`color` are unused.
++    unsigned char *rgba;
++
+     // New fields can be added here in new ABI-compatible library releases.
+ } ASS_Image;
+ 
+diff --git a/libass/ass_cache.c b/libass/ass_cache.c
+index 47069c1..8f459c5 100644
+--- a/libass/ass_cache.c
++++ b/libass/ass_cache.c
+@@ -235,6 +235,10 @@ static void outline_destruct(void *key, void *value)
+     OutlineHashKey *k = key;
+     ass_outline_free(&v->outline[0]);
+     ass_outline_free(&v->outline[1]);
++    ass_aligned_free(v->rgba);
++    ass_aligned_free(v->scaled_rgba);
++    v->rgba = NULL;
++    v->scaled_rgba = NULL;
+     switch (k->type) {
+     case OUTLINE_GLYPH:
+         ass_cache_dec_ref(k->u.glyph.font);
+diff --git a/libass/ass_cache.h b/libass/ass_cache.h
+index 53eac20..cb38852 100644
+--- a/libass/ass_cache.h
++++ b/libass/ass_cache.h
+@@ -40,6 +40,14 @@ typedef struct {
+     ASS_Rect cbox;  // bounding box of all control points
+     int advance;    // 26.6, advance distance to the next outline in line
+     int asc, desc;  // ascender/descender
++    // CBDT color bitmap glyph (non-NULL if this is a bitmap glyph)
++    uint8_t *rgba;          // premultiplied RGBA of the strike bitmap, w * h * 4
++    int rgba_w, rgba_h;     // native strike bitmap size in pixels
++    double rgba_gw, rgba_gh;   // bitmap size in glyph coordinate space
++    int rgba_left, rgba_top;   // bearings in glyph coordinate space
++    uint8_t *scaled_rgba;   // cached version scaled for rendering
++    int scaled_w, scaled_h;
++    double scaled_sx, scaled_sy;
+ } OutlineHashValue;
+ 
+ // Create definitions for bitmap, outline and composite hash keys
+diff --git a/libass/ass_font.c b/libass/ass_font.c
+index e5f9d44..87f882b 100644
+--- a/libass/ass_font.c
++++ b/libass/ass_font.c
+@@ -582,8 +582,31 @@ size_t ass_font_construct(void *key, void *value, void *priv)
+     return 1;
+ }
+ 
++bool ass_face_is_bitmap_strike(FT_Face face)
++{
++    return FT_HAS_FIXED_SIZES(face) && face->num_fixed_sizes > 0;
++}
++
++double ass_face_bitmap_scale(FT_Face face, double size)
++{
++    if (!ass_face_is_bitmap_strike(face))
++        return 1.0;
++    int ppem = face->available_sizes[0].y_ppem >> 6;
++    if (ppem <= 0)
++        ppem = face->available_sizes[0].height;
++    if (ppem <= 0)
++        ppem = 96;
++    return size / ppem;
++}
++
+ void ass_face_set_size(FT_Face face, double size)
+ {
++    if (ass_face_is_bitmap_strike(face)) {
++        /* CBDT/sbix bitmap strike font: the size is fixed; pick the strike,
++           scaling to the requested size is done by the caller */
++        FT_Select_Size(face, 0);
++        return;
++    }
+     FT_Size_RequestRec rq;
+     memset(&rq, 0, sizeof(rq));
+     rq.type = FT_SIZE_REQUEST_TYPE_REAL_DIM;
+@@ -779,8 +802,12 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
+ bool ass_font_get_glyph(ASS_Font *font, int face_index, int index,
+                         ASS_Hinting hinting)
+ {
+-    FT_Int32 flags = FT_LOAD_NO_BITMAP | FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH
+-            | FT_LOAD_IGNORE_TRANSFORM;
++    FT_Face face = font->faces[face_index];
++    FT_Int32 flags = FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH | FT_LOAD_IGNORE_TRANSFORM;
++    if (ass_face_is_bitmap_strike(face))
++        flags |= FT_LOAD_COLOR;  /* CBDT color bitmap glyph */
++    else
++        flags |= FT_LOAD_NO_BITMAP;
+     switch (hinting) {
+     case ASS_HINTING_NONE:
+         flags |= FT_LOAD_NO_HINTING;
+@@ -795,7 +822,6 @@ bool ass_font_get_glyph(ASS_Font *font, int face_index, int index,
+         break;
+     }
+ 
+-    FT_Face face = font->faces[face_index];
+     FT_Error error = FT_Load_Glyph(face, index, flags);
+     if (error) {
+         ass_msg(font->library, MSGL_WARN, "Error loading glyph, index %d",
+@@ -803,6 +829,9 @@ bool ass_font_get_glyph(ASS_Font *font, int face_index, int index,
+         return false;
+     }
+ 
++    if (face->glyph->format == FT_GLYPH_FORMAT_BITMAP)
++        return true;  /* color bitmap glyph: no outline transforms */
++
+     FT_Long style_flags = ass_face_get_style_flags(face);
+     if (!(style_flags & FT_STYLE_FLAG_ITALIC) && (font->desc.italic > 55))
+         ass_glyph_italicize(face);
+diff --git a/libass/ass_font.h b/libass/ass_font.h
+index 2388249..1244cf7 100644
+--- a/libass/ass_font.h
++++ b/libass/ass_font.h
+@@ -52,6 +52,8 @@ struct ass_font {
+ void ass_charmap_magic(ASS_Library *library, FT_Face face);
+ ASS_Font *ass_font_new(ASS_Renderer *render_priv, ASS_FontDesc *desc);
+ void ass_face_set_size(FT_Face face, double size);
++bool ass_face_is_bitmap_strike(FT_Face face);
++double ass_face_bitmap_scale(FT_Face face, double size);
+ int ass_face_get_weight(FT_Face face);
+ FT_Long ass_face_get_style_flags(FT_Face face);
+ bool ass_face_is_postscript(FT_Face face);
+diff --git a/libass/ass_fontselect.c b/libass/ass_fontselect.c
+index 2303876..9dce100 100644
+--- a/libass/ass_fontselect.c
++++ b/libass/ass_fontselect.c
+@@ -261,8 +261,9 @@ get_font_info(FT_Library lib, FT_Face face, const char *fallback_family_name,
+     char *fullnames[MAX_FULLNAME];
+     char *families[MAX_FULLNAME];
+ 
+-    // we're only interested in outlines
+-    if (!(face->face_flags & FT_FACE_FLAG_SCALABLE))
++    // we accept outline fonts and color bitmap (CBDT) fonts
++    if (!(face->face_flags & FT_FACE_FLAG_SCALABLE) &&
++        !(face->face_flags & FT_FACE_FLAG_COLOR))
+         return false;
+ 
+     for (i = 0; i < num_names; i++) {
 diff --git a/libass/ass_render.c b/libass/ass_render.c
-index ff51510..d27cba4 100644
+index ff51510..d51c352 100644
 --- a/libass/ass_render.c
 +++ b/libass/ass_render.c
 @@ -35,6 +35,10 @@
  #include "ass_priv.h"
  #include "ass_shaper.h"
-
+ 
 +#if HB_VERSION_ATLEAST(2, 1, 0)
 +#include <hb-ot.h>
 +#endif
@@ -19,22 +166,177 @@ index ff51510..d27cba4 100644
      free(text_info->combined_bitmaps);
 +    free(text_info->color_layers);
  }
-
+ 
  static bool render_context_init(RenderContext *state, ASS_Renderer *priv)
 @@ -108,6 +113,9 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
-
+ 
      ass_msg(library, MSGL_INFO, "libass API version: 0x%X", LIBASS_VERSION);
      ass_msg(library, MSGL_INFO, "libass source: %s", CONFIG_SOURCEVERSION);
 +#if HB_VERSION_ATLEAST(2, 1, 0)
 +    ass_msg(library, MSGL_V, "Color glyphs: OpenType COLR v0 / CPAL");
 +#endif
-
+ 
      error = FT_Init_FreeType(&ft);
      if (error) {
-@@ -2443,6 +2451,75 @@ static double restore_blur(int qblur)
+@@ -226,6 +234,7 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
+     img->result.color = color;
+     img->result.dst_x = dst_x;
+     img->result.dst_y = dst_y;
++    img->result.rgba = NULL;
+ 
+     img->source = source;
+     ass_cache_inc_ref(source);
+@@ -877,6 +886,19 @@ static ASS_Image *render_text(RenderContext *state)
+                              0, 1000000, tail, IMAGE_TYPE_CHARACTER, info->image);
+     }
+ 
++    for (unsigned i = 0; i < state->text_info.n_color_images; i++) {
++        ColorImage *ci = &state->text_info.color_images[i];
++        ASS_Image *img = my_draw_bitmap(ci->rgba, ci->w, ci->h, ci->w * 4,
++                                        ci->dst_x, ci->dst_y, 0xFFFFFF00u, NULL);
++        if (!img)
++            continue;
++        img->type = IMAGE_TYPE_CHARACTER;
++        img->rgba = ci->rgba;
++        *tail = img;
++        tail = &img->next;
++    }
++    state->text_info.n_color_images = 0;
++
+     *tail = 0;
+     blend_vector_clip(state, head);
+ 
+@@ -1110,6 +1132,90 @@ void ass_reset_render_context(RenderContext *state, ASS_Style *style)
+     state->font_encoding = style->Encoding;
+ }
+ 
++/* -------------------- CBDT color bitmap glyphs -------------------- */
++
++static uint8_t *bgra_to_rgba(const FT_Bitmap *bmp)
++{
++    int w = bmp->width, h = bmp->rows;
++    uint8_t *dst = ass_aligned_alloc(64, (size_t)w * h * 4, false);
++    if (!dst)
++        return NULL;
++    for (int y = 0; y < h; y++) {
++        const uint8_t *src = bmp->buffer + (uintptr_t)y * bmp->pitch;
++        uint8_t *o = dst + (size_t)y * w * 4;
++        for (int x = 0; x < w; x++) {
++            o[0] = src[2]; o[1] = src[1]; o[2] = src[0]; o[3] = src[3];
++            src += 4; o += 4;
++        }
++    }
++    return dst;
++}
++
++static uint8_t *scale_rgba_bilinear(const uint8_t *src, int sw, int sh, int dw, int dh)
++{
++    uint8_t *dst = ass_aligned_alloc(64, (size_t)dw * dh * 4, false);
++    if (!dst)
++        return NULL;
++    for (int y = 0; y < dh; y++) {
++        double fy = (y + 0.5) * sh / dh - 0.5;
++        int y0 = (int)floor(fy);
++        double ty = fy - y0;
++        for (int x = 0; x < dw; x++) {
++            double fx = (x + 0.5) * sw / dw - 0.5;
++            int x0 = (int)floor(fx);
++            double tx = fx - x0;
++            double acc[4] = { 0, 0, 0, 0 };
++            for (int dy = 0; dy < 2; dy++)
++                for (int dx = 0; dx < 2; dx++) {
++                    int xx = x0 + dx, yy = y0 + dy;
++                    double wgt = (dx ? tx : 1.0 - tx) * (dy ? ty : 1.0 - ty);
++                    if (wgt <= 0 || xx < 0 || yy < 0 || xx >= sw || yy >= sh)
++                        continue;
++                    const uint8_t *p = src + ((size_t)yy * sw + xx) * 4;
++                    for (int c = 0; c < 4; c++)
++                        acc[c] += p[c] * wgt;
++                }
++            uint8_t *o = dst + ((size_t)y * dw + x) * 4;
++            for (int c = 0; c < 4; c++)
++                o[c] = (uint8_t)FFMIN(255, lrint(acc[c]));
++        }
++    }
++    return dst;
++}
++
++static bool ass_get_color_bitmap_glyph(OutlineHashValue *v, FT_Face face, double size)
++{
++    FT_GlyphSlot slot = face->glyph;
++    if (slot->format != FT_GLYPH_FORMAT_BITMAP)
++        return false;
++    const FT_Bitmap *bmp = &slot->bitmap;
++    if (!bmp->buffer || bmp->pixel_mode != FT_PIXEL_MODE_BGRA ||
++        bmp->width <= 0 || bmp->rows <= 0)
++        return false;
++
++    uint8_t *rgba = bgra_to_rgba(bmp);
++    if (!rgba)
++        return false;
++
++    double f = ass_face_bitmap_scale(face, size);
++    v->rgba = rgba;
++    v->rgba_w = bmp->width;   /* native strike size */
++    v->rgba_h = bmp->rows;
++    v->rgba_gw = bmp->width * f;   /* size in glyph coordinate space (== size) */
++    v->rgba_gh = bmp->rows * f;
++    v->rgba_left = lrint(slot->bitmap_left * f);
++    v->rgba_top  = lrint(slot->bitmap_top * f);
++    v->advance = lrint(slot->advance.x * f);
++    v->asc  = lrint(face->size->metrics.ascender * f);
++    v->desc = lrint(-face->size->metrics.descender * f);
++    v->cbox.x_min = v->rgba_left * 64;
++    v->cbox.x_max = (int)((v->rgba_left + v->rgba_gw) * 64);
++    /* libass 内部字形坐标 y 向下（与 FT outline 翻转后一致） */
++    v->cbox.y_min = -v->rgba_top * 64;
++    v->cbox.y_max = (int)((-v->rgba_top + v->rgba_gh) * 64);
++    return true;
++}
++
+ /**
+  * \brief Start new event. Reset state.
+  */
+@@ -1154,6 +1260,7 @@ init_render_context(RenderContext *state, ASS_Event *event)
+ 
+ static void free_render_context(RenderContext *state)
+ {
++    state->text_info.n_color_images = 0;
+     state->font = NULL;
+     state->family.str = NULL;
+     state->family.len = 0;
+@@ -1246,6 +1353,8 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
+             if (!ass_font_get_glyph(k->font, k->face_index, k->glyph_index,
+                                     render_priv->settings.hinting))
+                 return 1;
++            if (ass_get_color_bitmap_glyph(v, k->font->faces[k->face_index], k->size))
++                break;
+             if (!ass_get_glyph_outline(&v->outline[0], &v->advance,
+                                        k->font->faces[k->face_index],
+                                        k->flags))
+@@ -1311,11 +1420,13 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
+         return 1;
+     }
+ 
+-    rectangle_reset(&v->cbox);
+-    ass_outline_update_cbox(&v->outline[0], &v->cbox);
+-    ass_outline_update_cbox(&v->outline[1], &v->cbox);
+-    if (v->cbox.x_min > v->cbox.x_max || v->cbox.y_min > v->cbox.y_max)
+-        v->cbox.x_min = v->cbox.y_min = v->cbox.x_max = v->cbox.y_max = 0;
++    if (!v->rgba) {
++        rectangle_reset(&v->cbox);
++        ass_outline_update_cbox(&v->outline[0], &v->cbox);
++        ass_outline_update_cbox(&v->outline[1], &v->cbox);
++        if (v->cbox.x_min > v->cbox.x_max || v->cbox.y_min > v->cbox.y_max)
++            v->cbox.x_min = v->cbox.y_min = v->cbox.x_max = v->cbox.y_max = 0;
++    }
+     v->valid = true;
+     return 1;
+ }
+@@ -2443,7 +2554,143 @@ static double restore_blur(int qblur)
      return sigma * sigma;
  }
-
+ 
 +// Expand COLR v0 records after layout. Keep the original glyph's advance,
 +// origin and transform, and let the outline/bitmap caches handle each layer.
 +// Return zero on any failure so the original glyph is still available.
@@ -105,12 +407,80 @@ index ff51510..d27cba4 100644
 +}
 +
  // Convert glyphs to bitmaps, combine them, apply blur, generate shadows.
++static void add_color_image(RenderContext *state, GlyphInfo *info)
++{
++    OutlineHashValue *v = info->outline;
++    TextInfo *ti = &state->text_info;
++    if (!v || !v->rgba)
++        return;
++
++    double m1[3][3], m[3][3];
++    calc_transform_matrix(state, info, m1);
++    double sx = info->transform.scale.x, sy = info->transform.scale.y;
++    double ox = info->transform.offset.x, oy = info->transform.offset.y;
++    for (int i = 0; i < 3; i++) {
++        m[i][0] = m1[i][0] * sx;
++        m[i][1] = m1[i][1] * sy;
++        m[i][2] = m1[i][0] * ox + m1[i][1] * oy + m1[i][2];
++    }
++    double x0 = (v->cbox.x_min + v->cbox.x_max) / 2.0;
++    double y0 = (v->cbox.y_min + v->cbox.y_max) / 2.0;
++    double z = m[2][2] > 0 ? m[2][2] : 1;
++    double cx = (m[0][0] * x0 + m[0][1] * y0 + m[0][2]) / z;
++    double cy = (m[1][0] * x0 + m[1][1] * y0 + m[1][2]) / z;
++
++    int w = FFMAX(1, lrint(v->rgba_gw * sx));
++    int h = FFMAX(1, lrint(v->rgba_gh * sy));
++
++    /* scale once per (sx, sy) and cache on the outline value */
++    if (!v->scaled_rgba || v->scaled_sx != sx || v->scaled_sy != sy) {
++        ass_aligned_free(v->scaled_rgba);
++        v->scaled_rgba = NULL;
++        if (w == v->rgba_w && h == v->rgba_h) {
++            v->scaled_rgba = ass_aligned_alloc(64, (size_t)w * h * 4, false);
++            if (v->scaled_rgba)
++                memcpy(v->scaled_rgba, v->rgba, (size_t)w * h * 4);
++        } else {
++            v->scaled_rgba = scale_rgba_bilinear(v->rgba, v->rgba_w, v->rgba_h, w, h);
++        }
++        if (!v->scaled_rgba)
++            return;
++        v->scaled_w = w;
++        v->scaled_h = h;
++        v->scaled_sx = sx;
++        v->scaled_sy = sy;
++    }
++
++    uint8_t *buf = ass_aligned_alloc(64, (size_t)w * h * 4, false);
++    if (!buf)
++        return;
++    memcpy(buf, v->scaled_rgba, (size_t)w * h * 4);
++
++    if (ti->n_color_images >= ti->max_color_images) {
++        unsigned cap = ti->max_color_images ? ti->max_color_images * 2 : 32;
++        ColorImage *ni = realloc(ti->color_images, cap * sizeof(ColorImage));
++        if (!ni) {
++            ass_aligned_free(buf);
++            return;
++        }
++        ti->color_images = ni;
++        ti->max_color_images = cap;
++    }
++    ColorImage *ci = &ti->color_images[ti->n_color_images++];
++    ci->w = w;
++    ci->h = h;
++    ci->dst_x = lrint(cx / 64.0 - w / 2.0);
++    ci->dst_y = lrint(cy / 64.0 - h / 2.0);
++    ci->rgba = buf;
++}
++
  static void render_and_combine_glyphs(RenderContext *state,
                                        double device_x, double device_y)
-@@ -2462,7 +2539,19 @@ static void render_and_combine_glyphs(RenderContext *state,
+ {
+@@ -2462,7 +2709,19 @@ static void render_and_combine_glyphs(RenderContext *state,
          if (info->skip)
              continue;
-
+ 
 -        for (; info; info = info->next) {
 +        GlyphInfo *next = info;
 +        unsigned layer = 0, n_layers = 0;
@@ -128,19 +498,19 @@ index ff51510..d27cba4 100644
              int flags = 0;
              if (info->border_style == 3)
                  flags |= FILTER_BORDER_STYLE_3;
-@@ -2528,14 +2617,17 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -2528,20 +2787,27 @@ static void render_and_combine_glyphs(RenderContext *state,
                  current_info->image = NULL;
-
+ 
                  current_info->bitmap_count = current_info->max_bitmap_count = 0;
 -                current_info->bitmaps = malloc(MAX_SUB_BITMAPS_INITIAL * sizeof(BitmapRef));
 +                unsigned capacity = n_layers ? 1 : MAX_SUB_BITMAPS_INITIAL;
 +                current_info->bitmaps = malloc(capacity * sizeof(BitmapRef));
                  if (!current_info->bitmaps)
                      continue;
-
+ 
 -                current_info->max_bitmap_count = MAX_SUB_BITMAPS_INITIAL;
 +                current_info->max_bitmap_count = capacity;
-
+ 
                  nb_bitmaps++;
 -                new_run = false;
 +                // Each paint layer must be composited independently. Restore
@@ -148,18 +518,95 @@ index ff51510..d27cba4 100644
 +                new_run = n_layers != 0;
              }
              assert(current_info);
-
+ 
+             ASS_Vector pos, pos_o;
+             info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
+             info->pos.y = double_to_d6(device_y) + info->pos.y;
++            if (info->outline && info->outline->rgba) {
++                add_color_image(state, info);
++                continue;
++            }
+             get_bitmap_glyph(state, info, &current_info->leftmost_x, &pos, &pos_o,
+                              &offset, !current_info->bitmap_count, flags);
+ 
 diff --git a/libass/ass_render.h b/libass/ass_render.h
-index e1eb7d2..bc12f18 100644
+index e1eb7d2..0209912 100644
 --- a/libass/ass_render.h
 +++ b/libass/ass_render.h
-@@ -193,6 +193,9 @@ typedef struct {
+@@ -184,6 +184,12 @@ typedef struct {
+     double asc, desc;
+ } LineInfo;
+ 
++typedef struct {
++    int w, h;
++    int dst_x, dst_y;
++    uint8_t *rgba;   // premultiplied RGBA, owned
++} ColorImage;
++
+ typedef struct {
+     GlyphInfo *glyphs;
+     FriBidiChar *event_text;
+@@ -193,6 +199,12 @@ typedef struct {
      int n_lines;
      CombinedBitmapInfo *combined_bitmaps;
      unsigned n_bitmaps;
 +    // Scratch space for one COLR glyph, independent of the shaping clusters.
 +    GlyphInfo *color_layers;
 +    unsigned max_color_layers;
++    // CBDT color bitmap glyphs for the current frame
++    ColorImage *color_images;
++    unsigned n_color_images, max_color_images;
      double height;
      int border_top;
      int border_bottom;
+diff --git a/libass/ass_shaper.c b/libass/ass_shaper.c
+index c3619b7..69e6892 100644
+--- a/libass/ass_shaper.c
++++ b/libass/ass_shaper.c
+@@ -195,9 +195,15 @@ static void set_run_features(ASS_Shaper *shaper, GlyphInfo *info)
+  */
+ static void update_hb_size(hb_font_t *hb_font, FT_Face face, FT_Size_Metrics *m)
+ {
++    unsigned upem = face->units_per_EM;
++    if (!upem && ass_face_is_bitmap_strike(face)) {
++        /* CBDT bitmap strike fonts have units_per_EM == 0; use the strike ppem */
++        int ppem = face->available_sizes[0].y_ppem >> 6;
++        upem = ppem > 0 ? ppem : 96;
++    }
+     hb_font_set_scale (hb_font,
+-            ((uint64_t) m->x_scale * (uint64_t) face->units_per_EM) >> 16,
+-            ((uint64_t) m->y_scale * (uint64_t) face->units_per_EM) >> 16);
++            ((uint64_t) m->x_scale * (uint64_t) upem) >> 16,
++            ((uint64_t) m->y_scale * (uint64_t) upem) >> 16);
+     hb_font_set_ppem (hb_font, m->x_ppem, m->y_ppem);
+ }
+ 
+@@ -258,6 +264,9 @@ size_t ass_glyph_metrics_construct(void *key, void *value, void *priv)
+         | FT_LOAD_IGNORE_TRANSFORM;
+ 
+     FT_Face face = k->font->faces[k->face_index];
++    bool bitmap = ass_face_is_bitmap_strike(face);
++    if (bitmap)
++        load_flags |= FT_LOAD_COLOR;
+ 
+     ass_face_set_size(face, k->size);
+ 
+@@ -268,6 +277,18 @@ size_t ass_glyph_metrics_construct(void *key, void *value, void *priv)
+ 
+     memcpy(v, &face->glyph->metrics, sizeof(FT_Glyph_Metrics));
+ 
++    if (bitmap && face->glyph->format == FT_GLYPH_FORMAT_BITMAP) {
++        double f = ass_face_bitmap_scale(face, k->size);
++        v->width  = lrint(v->width  * f);
++        v->height = lrint(v->height * f);
++        v->horiBearingX = lrint(v->horiBearingX * f);
++        v->horiBearingY = lrint(v->horiBearingY * f);
++        v->horiAdvance  = lrint(v->horiAdvance  * f);
++        v->vertBearingX = lrint(v->vertBearingX * f);
++        v->vertBearingY = lrint(v->vertBearingY * f);
++        v->vertAdvance  = lrint(v->vertAdvance  * f);
++    }
++
+     if (priv)  // rotate
+         v->horiAdvance = v->vertAdvance;
+ 

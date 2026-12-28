@@ -4,7 +4,7 @@ index f76d69e..a968e68 100644
 +++ b/doc/filters.texi
 @@ -8655,6 +8655,15 @@ and Thai. Requires libass to be built with HarfBuzz.
  @end table
-
+ 
  The default is @code{auto}.
 +
 +@item cuda
@@ -16,7 +16,7 @@ index f76d69e..a968e68 100644
 +each tile in libass order. The kernel writes a separate NV12 output frame.
 +Example: @code{ass=comments.ass:cuda=1}.
  @end table
-
+ 
  @subsection Commands
 diff --git a/libavfilter/ass_cuda.cu b/libavfilter/ass_cuda.cu
 new file mode 100644
@@ -559,9 +559,9 @@ index b1ac440..ba695d2 100644
 --- a/libavfilter/drawutils.c
 +++ b/libavfilter/drawutils.c
 @@ -21,7 +21,9 @@
-
+ 
  #include <string.h>
-
+ 
 +#include "config.h"
  #include "libavutil/avassert.h"
 +#include "libavutil/cpu.h"
@@ -571,7 +571,7 @@ index b1ac440..ba695d2 100644
 @@ -547,12 +549,64 @@ static void blend_line_hv16(uint8_t *dst, int dst_delta,
                        right, hband, hsub + vsub, xm);
  }
-
+ 
 +#if ARCH_X86_64 && HAVE_AVX2 && (defined(__GNUC__) || defined(__clang__))
 +#include <immintrin.h>
 +#define DRAW_MASK_AVX2 1
@@ -631,7 +631,7 @@ index b1ac440..ba695d2 100644
 +                          int xm, int left, int right, int hband, int use_avx2)
  {
 +    int x;
-
+ 
      if (left) {
          blend_pixel(dst, src, alpha, mask, mask_linesize, l2depth,
 @@ -560,7 +614,16 @@ static void blend_line_hv(uint8_t *dst, int dst_delta,
@@ -659,7 +659,7 @@ index b1ac440..ba695d2 100644
 +    int avx2 = 0;
      uint8_t *p;
      const uint8_t *m;
-
+ 
 @@ -590,6 +654,9 @@ void ff_blend_mask(FFDrawContext *draw, FFDrawColor *color,
      mask += ym0 * mask_linesize;
      if (mask_w <= 0 || mask_h <= 0 || !color->rgba[3])
@@ -812,28 +812,36 @@ index 0000000..2ddf125
 +    except (OSError, ValueError, RuntimeError) as exc:
 +        sys.exit(f"make_ptx.py: {exc}")
 diff --git a/libavfilter/vf_subtitles.c b/libavfilter/vf_subtitles.c
-index f90ac40..6dc6fbc 100644
+index f90ac40..5e800e3 100644
 --- a/libavfilter/vf_subtitles.c
 +++ b/libavfilter/vf_subtitles.c
 @@ -29,7 +29,9 @@
-
+ 
  #include <ass/ass.h>
-
+ 
 +#include "config.h"
  #include "config_components.h"
 +#include "libavutil/avassert.h"
  #if CONFIG_SUBTITLES_FILTER
  # include "libavcodec/avcodec.h"
  # include "libavcodec/codec_desc.h"
-@@ -45,6 +47,7 @@
+@@ -38,6 +40,7 @@
+ #include "libavutil/avstring.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
+ 
+ #include "filters.h"
+ #include "drawutils.h"
+@@ -45,6 +48,7 @@
  #include "formats.h"
  #include "video.h"
-
+ 
 +#define ASS_CUDA (CONFIG_CUDA && CONFIG_FFNVCODEC && CONFIG_ASS_FILTER && ARCH_X86_64)
  #define FF_ASS_FEATURE_WRAP_UNICODE     (LIBASS_VERSION >= 0x01600010)
-
+ 
  typedef struct AssContext {
-@@ -65,8 +68,24 @@ typedef struct AssContext {
+@@ -65,8 +69,24 @@ typedef struct AssContext {
      int shaping;
      FFDrawContext draw;
      int wrap_unicode;
@@ -844,7 +852,7 @@ index f90ac40..6dc6fbc 100644
 +    unsigned allocated, length;
 +#endif
  } AssContext;
-
+ 
 +/* libass stores an RGBA color in the format RRGGBBTT, where TT is the transparency level */
 +#define AR(c)  ( (c)>>24)
 +#define AG(c)  (((c)>>16)&0xFF)
@@ -857,11 +865,11 @@ index f90ac40..6dc6fbc 100644
 +
  #define OFFSET(x) offsetof(AssContext, x)
  #define FLAGS AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM
-
-@@ -166,6 +185,10 @@ static av_cold void uninit(AVFilterContext *ctx)
+ 
+@@ -166,6 +186,10 @@ static av_cold void uninit(AVFilterContext *ctx)
  {
      AssContext *ass = ctx->priv;
-
+ 
 +#if ASS_CUDA
 +    cuda_release(ctx);
 +    av_freep(&ass->atlas);
@@ -869,7 +877,7 @@ index f90ac40..6dc6fbc 100644
      if (ass->track)
          ass_free_track(ass->track);
      if (ass->renderer)
-@@ -178,6 +201,11 @@ static int query_formats(const AVFilterContext *ctx,
+@@ -178,6 +202,11 @@ static int query_formats(const AVFilterContext *ctx,
                           AVFilterFormatsConfig **cfg_in,
                           AVFilterFormatsConfig **cfg_out)
  {
@@ -881,40 +889,169 @@ index f90ac40..6dc6fbc 100644
      return ff_set_common_formats2(ctx, cfg_in, cfg_out,
                                    ff_draw_supported_pixel_formats(0));
  }
-@@ -188,7 +216,7 @@ static int config_input(AVFilterLink *inlink)
+@@ -188,7 +217,7 @@ static int config_input(AVFilterLink *inlink)
      AssContext *ass = ctx->priv;
      int ret;
-
+ 
 -    ret = ff_draw_init2(&ass->draw, inlink->format,
 +    ret = ff_draw_init2(&ass->draw, ass->cuda ? AV_PIX_FMT_YUV420P : inlink->format,
                          ass_get_color_space(ass->track->YCbCrMatrix, inlink->colorspace),
                          ass_get_color_range(ass->track->YCbCrMatrix, inlink->color_range),
                          inlink->alpha_mode, ass->alpha ? FF_DRAW_PROCESS_ALPHA : 0);
-@@ -211,12 +239,6 @@ static int config_input(AVFilterLink *inlink)
+@@ -211,16 +240,136 @@ static int config_input(AVFilterLink *inlink)
      return 0;
  }
-
+ 
 -/* libass stores an RGBA color in the format RRGGBBTT, where TT is the transparency level */
 -#define AR(c)  ( (c)>>24)
 -#define AG(c)  (((c)>>16)&0xFF)
 -#define AB(c)  (((c)>>8) &0xFF)
 -#define AA(c)  ((0xFF-(c)) &0xFF)
--
++static inline uint8_t blend_u8(uint8_t dst, uint8_t src, unsigned a)
++{
++    return (uint8_t)((src * a + dst * (255 - a) + 127) / 255);
++}
++
++/* Blend a premultiplied RGBA image onto the frame (planar 8-bit YUV fast path,
++   fallback to per-pixel ff_blend_mask for other formats). */
++static void overlay_ass_rgba(AssContext *ass, AVFrame *picref, const ASS_Image *image)
++{
++    FFDrawContext *draw = &ass->draw;
++    const int w = image->w, h = image->h;
++    const int x0 = image->dst_x, y0 = image->dst_y;
++    const int W = picref->width, H = picref->height;
++
++    if (draw->desc->comp[0].depth == 8 && draw->nb_planes >= 3 &&
++        (draw->format == AV_PIX_FMT_YUV420P || draw->format == AV_PIX_FMT_YUVJ420P ||
++         draw->format == AV_PIX_FMT_YUV422P || draw->format == AV_PIX_FMT_YUVJ422P ||
++         draw->format == AV_PIX_FMT_YUV444P || draw->format == AV_PIX_FMT_YUVJ444P)) {
++        const int hsub = draw->hsub[1], vsub = draw->vsub[1];
++
++        /* luma */
++        for (int y = 0; y < h; y++) {
++            int dy = y0 + y;
++            const uint8_t *row = image->rgba + (size_t)y * w * 4;
++            uint8_t *ydst;
++            if (dy < 0 || dy >= H)
++                continue;
++            ydst = picref->data[0] + (ptrdiff_t)dy * picref->linesize[0];
++            for (int x = 0; x < w; x++) {
++                int dx = x0 + x;
++                const uint8_t *px = row + x * 4;
++                uint8_t c[4];
++                FFDrawColor col;
++                unsigned a = px[3];
++                if (dx < 0 || dx >= W || !a)
++                    continue;
++                c[0] = (px[0] * 255 + a / 2) / a;
++                c[1] = (px[1] * 255 + a / 2) / a;
++                c[2] = (px[2] * 255 + a / 2) / a;
++                c[3] = a;
++                ff_draw_color(draw, &col, c);
++                ydst[dx] = blend_u8(ydst[dx], col.comp[0].u8[0], a);
++            }
++        }
++        /* chroma (averaged over each subsampled block) */
++        {
++            int cx0 = x0 >> hsub, cx1 = (x0 + w + (1 << hsub) - 1) >> hsub;
++            int cy0 = y0 >> vsub, cy1 = (y0 + h + (1 << vsub) - 1) >> vsub;
++            int cW = (W + (1 << hsub) - 1) >> hsub, cH = (H + (1 << vsub) - 1) >> vsub;
++            for (int cy = cy0; cy < cy1; cy++) {
++                for (int cx = cx0; cx < cx1; cx++) {
++                    int px0 = (cx << hsub) - x0, py0 = (cy << vsub) - y0;
++                    int ax = FFMAX(px0, 0), bx = FFMIN(px0 + (1 << hsub), w);
++                    int ay = FFMAX(py0, 0), by = FFMIN(py0 + (1 << vsub), h);
++                    unsigned sum_a = 0, sum[3] = { 0, 0, 0 };
++                    uint8_t c[4];
++                    FFDrawColor col;
++                    int n = (bx - ax) * (by - ay);
++                    if (n <= 0 || cx < 0 || cx >= cW || cy < 0 || cy >= cH)
++                        continue;
++                    for (int yy = ay; yy < by; yy++) {
++                        const uint8_t *row = image->rgba + (size_t)yy * w * 4;
++                        for (int xx = ax; xx < bx; xx++) {
++                            const uint8_t *p = row + xx * 4;
++                            sum_a += p[3];
++                            sum[0] += p[0];
++                            sum[1] += p[1];
++                            sum[2] += p[2];
++                        }
++                    }
++                    if (!sum_a)
++                        continue;
++                    {
++                        unsigned a = sum_a / n;
++                        if (!a)
++                            continue;
++                        c[0] = FFMIN(255, (sum[0] / n) * 255 / a);
++                        c[1] = FFMIN(255, (sum[1] / n) * 255 / a);
++                        c[2] = FFMIN(255, (sum[2] / n) * 255 / a);
++                        c[3] = a;
++                        ff_draw_color(draw, &col, c);
++                        picref->data[1][(ptrdiff_t)cy * picref->linesize[1] + cx] =
++                            blend_u8(picref->data[1][(ptrdiff_t)cy * picref->linesize[1] + cx],
++                                     col.comp[1].u8[0], a);
++                        picref->data[2][(ptrdiff_t)cy * picref->linesize[2] + cx] =
++                            blend_u8(picref->data[2][(ptrdiff_t)cy * picref->linesize[2] + cx],
++                                     col.comp[2].u8[0], a);
++                    }
++                }
++            }
++        }
++        return;
++    }
++
++    /* generic fallback: per-pixel ff_blend_mask */
++    {
++        static const uint8_t full_mask = 0xFF;
++        for (int y = 0; y < h; y++) {
++            int dy = y0 + y;
++            if (dy < 0 || dy >= H)
++                continue;
++            for (int x = 0; x < w; x++) {
++                int dx = x0 + x;
++                const uint8_t *px = image->rgba + ((size_t)y * w + x) * 4;
++                uint8_t c[4];
++                FFDrawColor col;
++                unsigned a = px[3];
++                if (dx < 0 || dx >= W || !a)
++                    continue;
++                c[0] = (px[0] * 255 + a / 2) / a;
++                c[1] = (px[1] * 255 + a / 2) / a;
++                c[2] = (px[2] * 255 + a / 2) / a;
++                c[3] = a;
++                ff_draw_color(draw, &col, c);
++                ff_blend_mask(draw, &col, picref->data, picref->linesize, W, H,
++                              &full_mask, 1, 1, 1, 3, 0, dx, dy);
++            }
++        }
++    }
++}
+ 
  static void overlay_ass_image(AssContext *ass, AVFrame *picref,
                                const ASS_Image *image)
  {
-@@ -245,6 +267,10 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
+     for (; image; image = image->next) {
++        if (image->rgba) {
++            /* CBDT color bitmap: premultiplied RGBA pixels */
++            overlay_ass_rgba(ass, picref, image);
++            continue;
++        }
+         uint8_t rgba_color[] = {AR(image->color), AG(image->color), AB(image->color), AA(image->color)};
+         FFDrawColor color;
+         ff_draw_color(&ass->draw, &color, rgba_color);
+@@ -245,6 +394,10 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
      if (detect_change)
          av_log(ctx, AV_LOG_DEBUG, "Change happened at time ms:%f\n", time_ms);
-
+ 
 +#if ASS_CUDA
 +    if (ass->cuda)
 +        return composite_cuda(ctx, picref, image);
 +#endif
      overlay_ass_image(ass, picref, image);
-
+ 
      return ff_filter_frame(outlink, picref);
-@@ -265,6 +291,9 @@ static const AVFilterPad ass_inputs[] = {
+@@ -265,6 +418,9 @@ static const AVFilterPad ass_inputs[] = {
  static const AVOption ass_options[] = {
      COMMON_OPTIONS
      SHAPING_OPTIONS
@@ -924,10 +1061,10 @@ index f90ac40..6dc6fbc 100644
      {"script", "set the ASS script to render instead of reading a file", OFFSET(script), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS | AV_OPT_FLAG_RUNTIME_PARAM },
      {NULL},
  };
-@@ -301,6 +330,11 @@ static av_cold int init_ass(AVFilterContext *ctx)
+@@ -301,6 +457,11 @@ static av_cold int init_ass(AVFilterContext *ctx)
      if (ret < 0)
          return ret;
-
+ 
 +#if ASS_CUDA
 +    /* The CUDA kernel reads the decoder surface and writes a new frame. */
 +    if (ass->cuda)
@@ -935,8 +1072,8 @@ index f90ac40..6dc6fbc 100644
 +#endif
      /* Initialize fonts */
      ass_set_fonts(ass->renderer, NULL, NULL, 1, NULL, 1);
-
-@@ -325,7 +359,12 @@ const FFFilter ff_vf_ass = {
+ 
+@@ -325,7 +486,12 @@ const FFFilter ff_vf_ass = {
      .init          = init_ass,
      .uninit        = uninit,
      FILTER_INPUTS(ass_inputs),
