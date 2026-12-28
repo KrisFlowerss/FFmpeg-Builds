@@ -14,6 +14,7 @@ ffbuild_dockerbuild() {
         --prefix="$FFBUILD_PREFIX"
         --disable-shared
         --enable-static
+        --with-png=yes
     )
 
     if [[ $TARGET == win* || $TARGET == linux* ]]; then
